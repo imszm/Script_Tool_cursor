@@ -28,7 +28,7 @@ from ppx_testkit.apps.pctool.l5_upgrade_stress import SnRule, make_sn, next_sequ
 from ppx_testkit.apps.pctool.upgrade_log_stress import classify_log, new_log_part
 from ppx_testkit.apps.whitebox.lrd_debug import LrdLedConfig, apply_and_verify
 from ppx_testkit.core.protocol.ble_client import BleResult
-from ppx_testkit.core.protocol.ppx_types import BrakeStateV2, RegionDataV2
+from ppx_testkit.core.protocol.ppx_types import BrakeStateV2, ModeV2, RegionDataV2
 from ppx_testkit.exceptions import ConfigError
 
 
@@ -46,20 +46,32 @@ class _Clock:
 class _Motor:
     """按写入更新刹车状态，读寄存器返回对应字段。"""
 
-    def __init__(self) -> None:
+    def __init__(self, trace: list[tuple[str, int]] | None = None, name: str = "") -> None:
         self.brake = int(BrakeStateV2.CLOSED)
+        self.speed_fb = 0
+        self.err = 0
         self.writes: list[tuple[int, dict[str, Any]]] = []
+        self.trace = trace
+        self.name = name
         self.transport = type("T", (), {"reconnect": lambda *a, **k: None})()
 
     def write(self, reg: int, fields: dict[str, Any], **_kw: Any) -> None:
         self.writes.append((reg, dict(fields)))
         if "brake_state" in fields:
             self.brake = int(fields["brake_state"])
+        mode = fields.get("run_mode")
+        if mode == int(ModeV2.CLUTCH_OPEN):
+            self.brake = int(BrakeStateV2.OPENED)
+        elif mode == int(ModeV2.LOCK):
+            self.brake = int(BrakeStateV2.CLOSED)
+        if self.trace is not None and "target_speed" in fields:
+            self.trace.append((self.name, int(fields["target_speed"])))
 
     def read(self, reg: int, nums: int = 1, **_kw: Any) -> RegionDataV2:
         data = RegionDataV2()
-        data.mcu_errcode = 0
+        data.mcu_errcode = self.err
         data.brake_state = self.brake
+        data.motor_speed = self.speed_fb
         data.mosfet_temp = 40
         data.motor_temp = 50
         return data
@@ -94,6 +106,111 @@ def test_brake_round_unlock_and_lock() -> None:
 
     cycle.teardown(RunSummary(station="st", target_cycles=1))
     assert "1/1" in cycle.stats()["解锁成功率"]
+
+
+def _speed_writes(motor: _Motor, speed: int) -> list[dict[str, Any]]:
+    """取出写进目标转速且数值等于 speed 的字段。"""
+    return [fields for _reg, fields in motor.writes if fields.get("target_speed") == speed]
+
+
+def test_brake_keepalive_resends_speed_while_running() -> None:
+    """转速要按周期重发。只发一次时电机转一下就停。"""
+    clock = _Clock()
+    tested, load = _Motor(), _Motor()
+    cfg = BrakeTestConfig(
+        cycles=1,
+        pre_run_s=0.5,
+        run_time_min_s=0.5,
+        run_time_max_s=0.5,
+        stop_before_lock_s=0,
+        round_interval_s=0,
+        command_retry_delay_s=0,
+        keepalive_interval_s=0.2,
+        hold_slice_s=0.02,
+        clear_error_on_start=False,
+        clear_error_each_round=False,
+        clear_error_before_unlock=False,
+        tested=MotorProfile(2, -1000, 100, 10),
+        load=MotorProfile(4, 1000, 100, 20),
+    )
+    cycle = BrakeLockUnlockCycle(
+        MotorLink(tested, "被测", retries=1, retry_delay_s=0, sleep=clock.sleep),
+        MotorLink(load, "负载", retries=1, retry_delay_s=0, sleep=clock.sleep),
+        cfg, sleep=clock.sleep, clock=clock,
+    )
+    result = cycle.run_cycle(1)
+    assert result.passed, result.detail
+    assert len(_speed_writes(load, 1000)) >= 4
+    assert len(_speed_writes(tested, -1000)) >= 2
+    stopped = False
+    for _reg, fields in tested.writes:
+        if fields.get("target_speed") == 0:
+            stopped = True
+        assert not (stopped and fields.get("target_speed") == -1000)
+
+
+def test_drag_stops_load_while_tested_keeps_running() -> None:
+    """对拖结束后先停负载；负载还在转时，被测继续保持反向转速，且不再把负载拉回 1000。"""
+    clock = _Clock()
+    trace: list[tuple[str, int]] = []
+    tested, load = _Motor(trace, "tested"), _Motor(trace, "load")
+    load.speed_fb = 800
+    cfg = BrakeTestConfig(
+        cycles=1,
+        pre_run_s=0,
+        run_time_min_s=0.2,
+        run_time_max_s=0.2,
+        stop_before_lock_s=0.3,
+        keepalive_interval_s=0.2,
+        hold_slice_s=0.02,
+        command_retry_delay_s=0,
+        clear_error_on_start=False,
+        clear_error_each_round=False,
+        clear_error_before_unlock=False,
+        tested=MotorProfile(2, -1000, 50, 10),
+        load=MotorProfile(4, 1000, 50, 20),
+    )
+    cycle = BrakeLockUnlockCycle(
+        MotorLink(tested, "被测", retries=1, retry_delay_s=0, sleep=clock.sleep),
+        MotorLink(load, "负载", retries=1, retry_delay_s=0, sleep=clock.sleep),
+        cfg, sleep=clock.sleep, clock=clock,
+    )
+    result = cycle.run_cycle(1)
+    assert result.passed, result.detail
+    load_stop = trace.index(("load", 0))
+    tested_stop = trace.index(("tested", 0))
+    assert load_stop < tested_stop
+    assert ("tested", -1000) in trace[load_stop:tested_stop]
+    assert ("load", 1000) not in trace[load_stop:]
+
+
+def test_sticky_load_error_does_not_stop_the_round() -> None:
+    """清除不掉的错误码不能在预运行阶段把整轮停掉。"""
+    clock = _Clock()
+    tested, load = _Motor(), _Motor()
+    load.err = 0x800
+    cfg = BrakeTestConfig(
+        cycles=1,
+        pre_run_s=0.2,
+        run_time_min_s=0,
+        run_time_max_s=0,
+        stop_before_lock_s=0,
+        round_interval_s=0,
+        command_retry_delay_s=0,
+        keepalive_interval_s=0.1,
+        hold_slice_s=0.02,
+        clear_error_on_start=False,
+        clear_error_each_round=False,
+        clear_error_before_unlock=False,
+    )
+    cycle = BrakeLockUnlockCycle(
+        MotorLink(tested, "被测", retries=1, retry_delay_s=0, sleep=clock.sleep),
+        MotorLink(load, "负载", retries=1, retry_delay_s=0, sleep=clock.sleep),
+        cfg, sleep=clock.sleep, clock=clock,
+    )
+    result = cycle.run_cycle(1)
+    assert result.passed, result.detail
+    assert "解锁成功" in result.detail
 
 
 def test_overheat_requires_hysteresis() -> None:

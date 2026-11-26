@@ -1,6 +1,7 @@
-# R3 电磁刹车解锁 / 上锁成功率压测（迁移自优化完整版，单线程顺序执行）。
-# 最早的双线程 + 本机 TCP 版本不恢复，差异留到实机核对。
-#   ppx-test run r3_brake_lock_unlock --port tested=COM28 --port load=COM11
+# R3 电磁刹车解锁 / 上锁成功率压测。时序对齐这两份实机脚本，单线程顺序执行：
+#   负载电机_解锁上锁成功率测试.py
+#   被测电机_解锁上锁成功率测试.py
+#   ppx-test run r3_brake_lock_unlock --port tested=COM10 --port load=COM11
 station: r3_brake_lock_unlock
 app: motor.brake_lock_unlock
 description: R3 电磁刹车解锁/上锁（单线程顺序执行；超温保护默认关闭）
@@ -36,13 +37,13 @@ brake_test:
   clear_error_on_start: true
   clear_error_each_round: true  # 负载电机每轮清错
   clear_error_before_unlock: true
-  command_retries: 3            # 旧脚本 send_cmd_with_retry
-  command_retry_delay_s: 0.1
+  command_retries: 5            # 参考脚本 send_cmd_with_retry(retries=5)
+  command_retry_delay_s: 0.5
 
-  # brake_reg: 写 brake_state 寄存器 OPENED/CLOSED（优化版做法）
-  # clutch_mode / lock_mode: 写 run_mode=12 / 3（原版做法）
-  unlock_method: brake_reg
-  lock_method: brake_reg
+  # clutch_mode / lock_mode: 运行模式 12 解锁、模式 3 上锁（被测电机脚本）
+  # brake_reg: 改为直接写刹车寄存器
+  unlock_method: clutch_mode
+  lock_method: lock_mode
   unlock_check_timeout_s: 1.0   # 解锁判定：错误码==0 且 刹车==OPENED
   unlock_poll_interval_s: 0.1
   relock_on_unlock_fail: true   # 解锁失败后给被测电机上锁，避免下一轮从“已打开”状态开始
@@ -50,18 +51,18 @@ brake_test:
   lock_check_timeout_s: 1.0
   lock_poll_interval_s: 0.1
 
-  pre_run_s: 1.0                # 负载预运行（优化版 0.5s + 0.5s）
-  run_time_min_s: 1.0           # 解锁后对拖时长；max > min 时在区间内随机（原版 1~2s）
-  run_time_max_s: 1.0
-  stop_before_lock_s: 1.0       # 被测减速停止后等待再上锁
-  stop_accel: 100
-  keepalive_interval_s: 0.0     # >0 时运行阶段周期重发转速/电流（原版 0.2s），0 = 不重发（优化版）
+  pre_run_s: 0.5                # 负载脚本循环是 0.5s，每 0.1s 重发 1000rpm；第一帧先发 100rpm
+  run_time_min_s: 1.0           # 解锁后双机反向对拖，区间内随机
+  run_time_max_s: 2.0           # 负载脚本 random.uniform(1.0, 2.0)
+  stop_before_lock_s: 3.0       # 负载速度归零后，等到反馈转速 < 10rpm，最多 3s，再补 3 帧 0
+  stop_accel: 50
+  keepalive_interval_s: 0.2     # 对拖和等待上锁时重发转速。0 = 只发一次，电机转一下就停
   hold_slice_s: 0.02
   lock_on_teardown: true
   reconnect_delay_s: 0.5
 
-  tested: { run_mode: 2, speed: -1000, accel: 100, current: 10 }   # 骑行模式，与负载反向对拖
-  load:   { run_mode: 4, speed: 1000, accel: 100, current: 20 }    # 推行模式
+  tested: { run_mode: 2, speed: -1000, accel: 50, current: 10 }  # 骑行模式，持续下发直到进入锁车模式
+  load:   { run_mode: 4, speed: 1000, accel: 50, current: 20 }   # 推行模式。电流、转速与负载脚本的重发帧相同
 
   overheat:                     # 超温保护（来自原版脚本，可选）
     enabled: false

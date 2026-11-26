@@ -233,6 +233,14 @@ class MotorLink:
             lambda: write_brake_state(self.client, state, label=f"{self.label}刹车{state}"),
         )
 
+    def read_motor_speed(self) -> int | None:
+        """读取反馈转速，单位 rpm。通信失败返回 None。"""
+        ok, data = self._try(
+            "读转速",
+            lambda: read_regs(self.client, RegV2.MOTOR_SPEED, 1, label=f"{self.label}转速"),
+        )
+        return int(data.motor_speed) if ok else None
+
     def read_error_code(self) -> int | None:
         """读取故障码。失败返回 None。"""
         ok, data = self._try(
