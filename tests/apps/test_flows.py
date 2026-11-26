@@ -30,6 +30,7 @@ from ppx_testkit.apps.whitebox.lrd_debug import LrdLedConfig, apply_and_verify
 from ppx_testkit.core.protocol.ble_client import BleResult
 from ppx_testkit.core.protocol.ppx_types import BrakeStateV2, ModeV2, RegionDataV2
 from ppx_testkit.exceptions import ConfigError
+from ppx_testkit.settings import load_settings
 
 
 class _Clock:
@@ -50,6 +51,8 @@ class _Motor:
         self.brake = int(BrakeStateV2.CLOSED)
         self.speed_fb = 0
         self.err = 0
+        self.mos = 40
+        self.motor_temp = 50
         self.writes: list[tuple[int, dict[str, Any]]] = []
         self.trace = trace
         self.name = name
@@ -72,8 +75,8 @@ class _Motor:
         data.mcu_errcode = self.err
         data.brake_state = self.brake
         data.motor_speed = self.speed_fb
-        data.mosfet_temp = 40
-        data.motor_temp = 50
+        data.mosfet_temp = self.mos
+        data.motor_temp = self.motor_temp
         return data
 
 
@@ -216,6 +219,59 @@ def test_sticky_load_error_does_not_stop_the_round() -> None:
 def test_overheat_requires_hysteresis() -> None:
     with pytest.raises(ConfigError, match="回差"):
         OverheatConfig(mos_recover=90, mos_limit=85)
+
+
+def test_overheat_defaults_pause_until_both_temps_drop() -> None:
+    """任一温度超限就暂停；两侧 MOSFET 和电机都低于恢复值才继续。"""
+    settings = load_settings("r3_brake_lock_unlock", use_local=False, environ={})
+    shipped = settings.section("brake_test", BrakeTestConfig).overheat
+    assert shipped.enabled is True
+    assert (shipped.mos_limit, shipped.mos_recover) == (85.0, 50.0)
+    assert (shipped.motor_limit, shipped.motor_recover) == (150.0, 80.0)
+
+    clock = _Clock()
+    tested, load = _Motor(), _Motor()
+    tested.mos, tested.motor_temp = 86, 40
+    load.mos, load.motor_temp = 40, 151
+    stage = {"n": 0}
+
+    def sleep(seconds: float) -> None:
+        clock.sleep(seconds)
+        if seconds < 2:
+            return
+        stage["n"] += 1
+        if stage["n"] == 1:
+            # 等于恢复阈值仍不能继续
+            tested.mos, tested.motor_temp = 50, 40
+            load.mos, load.motor_temp = 40, 80
+        else:
+            tested.mos, tested.motor_temp = 49, 79
+            load.mos, load.motor_temp = 49, 79
+
+    cfg = BrakeTestConfig(
+        cycles=1,
+        pre_run_s=0,
+        run_time_min_s=0,
+        run_time_max_s=0,
+        stop_before_lock_s=0,
+        command_retry_delay_s=0,
+        clear_error_on_start=False,
+        clear_error_each_round=False,
+        clear_error_before_unlock=False,
+        keepalive_interval_s=0,
+    )
+    cycle = BrakeLockUnlockCycle(
+        MotorLink(tested, "被测", retries=1, retry_delay_s=0, sleep=sleep),
+        MotorLink(load, "负载", retries=1, retry_delay_s=0, sleep=sleep),
+        cfg, sleep=sleep, clock=clock,
+    )
+    assert cycle._hot_reason({"tested": (85, 150), "load": (40, 40)}) is None
+    assert cycle._hot_reason({"tested": (86, 40), "load": (40, 40)})
+    assert cycle._hot_reason({"tested": (40, 151), "load": (40, 40)})
+    result = cycle.run_cycle(1)
+    assert result.passed, result.detail
+    assert cycle.cooldowns == 1
+    assert stage["n"] == 2
 
 
 class _Led:

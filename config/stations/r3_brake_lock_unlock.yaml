@@ -4,7 +4,7 @@
 #   ppx-test run r3_brake_lock_unlock --port tested=COM10 --port load=COM11
 station: r3_brake_lock_unlock
 app: motor.brake_lock_unlock
-description: R3 电磁刹车解锁/上锁（单线程顺序执行；超温保护默认关闭）
+description: R3 电磁刹车解锁/上锁（单线程顺序执行；超温保护默认开启，降温后继续）
 
 serial:
   tested:                       # 被测电机 MCB
@@ -64,12 +64,12 @@ brake_test:
   tested: { run_mode: 2, speed: -1000, accel: 50, current: 10 }  # 骑行模式，持续下发直到进入锁车模式
   load:   { run_mode: 4, speed: 1000, accel: 50, current: 20 }   # 推行模式。电流、转速与负载脚本的重发帧相同
 
-  overheat:                     # 超温保护（来自原版脚本，可选）
-    enabled: false
-    mos_limit: 85
-    motor_limit: 150
-    mos_recover: 70             # 回差，防止抖动
-    motor_recover: 120
+  overheat:                     # 任一温度超限即暂停；两侧 MOSFET 和电机都降到恢复值以下才继续
+    enabled: true
+    mos_limit: 85               # MOSFET 大于该值暂停
+    motor_limit: 150            # 电机大于该值暂停
+    mos_recover: 50             # MOSFET 小于该值才允许恢复
+    motor_recover: 80           # 电机小于该值才允许恢复
     check_interval_s: 0.2
     cooldown_poll_s: 2.0
     max_read_failures: 10       # 冷却期间温度连续读取失败次数 -> 熔断

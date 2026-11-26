@@ -95,13 +95,17 @@ class MotorProfile:
 
 @dataclass(frozen=True)
 class OverheatConfig:
-    """超温保护（来自原版脚本，默认关闭）。超过 limit 立即停机，降到 recover 以下才继续。"""
+    """超温保护，默认开启。
 
-    enabled: bool = False
+    MOSFET 或电机温度任一大于 limit 即停机。被测和负载两侧的 MOSFET、电机温度
+    都小于 recover 之后才继续。等于阈值不算超限，也不算已经恢复。
+    """
+
+    enabled: bool = True
     mos_limit: float = 85.0
     motor_limit: float = 150.0
-    mos_recover: float = 70.0
-    motor_recover: float = 120.0
+    mos_recover: float = 50.0
+    motor_recover: float = 80.0
     check_interval_s: float = 0.2
     cooldown_poll_s: float = 2.0
     max_read_failures: int = 10
