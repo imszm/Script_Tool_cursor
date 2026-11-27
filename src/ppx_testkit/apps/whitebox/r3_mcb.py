@@ -49,6 +49,7 @@ from ppx_testkit.logger import RunContext
 from ppx_testkit.profiles.r3 import (
     R3,
     call_reconnect,
+    format_mcu_error,
     has_reconnect,
     read_regs,
     write_clear_error,
@@ -332,7 +333,7 @@ class R3McbTester(R3BasicCases, R3StabilityCases, R3MenuCases):
         if data is None:
             return False
         log.info("--- 当前电机状态 ---")
-        log.info("故障码: %s", data.mcu_errcode)
+        log.info("故障码: %s", format_mcu_error(int(data.mcu_errcode)))
         log.info("转速: %s rpm", data.motor_speed)
         log.info("母线电压: %.1f V", data.bus_voltage * 0.1)
         log.info("母线电流: %.1f A", data.bus_current * 0.1)

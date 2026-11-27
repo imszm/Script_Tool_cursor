@@ -23,13 +23,17 @@ from ppx_testkit.apps.motor.brake_lock_unlock import (
     MotorLink,
     MotorProfile,
     OverheatConfig,
+    _CommFuse,
 )
 from ppx_testkit.apps.pctool.l5_upgrade_stress import SnRule, make_sn, next_sequence, render_text
 from ppx_testkit.apps.pctool.upgrade_log_stress import classify_log, new_log_part
 from ppx_testkit.apps.whitebox.lrd_debug import LrdLedConfig, apply_and_verify
 from ppx_testkit.core.protocol.ble_client import BleResult
-from ppx_testkit.core.protocol.ppx_types import BrakeStateV2, ModeV2, RegionDataV2
-from ppx_testkit.exceptions import ConfigError
+from ppx_testkit.core.protocol.ppx_types import BrakeStateV2, ModeV2, RegionDataV2, RegV2
+from ppx_testkit.core.runner.result import CycleResult
+from ppx_testkit.core.runner.stress_runner import StressRunner
+from ppx_testkit.exceptions import ConfigError, HardwareError, TestAbort
+from ppx_testkit.profiles.r3 import is_drive_fault
 from ppx_testkit.settings import load_settings
 
 
@@ -164,6 +168,7 @@ def test_drag_stops_load_while_tested_keeps_running() -> None:
         run_time_min_s=0.2,
         run_time_max_s=0.2,
         stop_before_lock_s=0.3,
+        hold_after_lock_s=0,
         keepalive_interval_s=0.2,
         hold_slice_s=0.02,
         command_retry_delay_s=0,
@@ -185,6 +190,99 @@ def test_drag_stops_load_while_tested_keeps_running() -> None:
     assert load_stop < tested_stop
     assert ("tested", -1000) in trace[load_stop:tested_stop]
     assert ("load", 1000) not in trace[load_stop:]
+
+
+def test_drive_fault_bits_follow_warning_flags() -> None:
+    """离合器故障和母线电压过高、过低会停测。电磁刹车位和空码不会。"""
+    assert is_drive_fault(0x2000)
+    assert is_drive_fault(0x40000)
+    assert is_drive_fault(0x80000)
+    assert not is_drive_fault(0x800)
+    assert not is_drive_fault(0)
+
+
+class _RelatchFault(_Motor):
+    """第一次清错成功；之后的第二次非零转速再把故障置上。"""
+
+    def __init__(self, code: int) -> None:
+        super().__init__()
+        self.code = code
+        self.err = code
+        self._armed = False
+        self._speeds_after_clear = 0
+
+    def write(self, reg: int, fields: dict[str, Any], **kwargs: Any) -> None:
+        super().write(reg, fields, **kwargs)
+        if "rt_setting" in fields:
+            self.err = 0
+            self._armed = True
+            self._speeds_after_clear = 0
+        speed = fields.get("target_speed")
+        if self._armed and isinstance(speed, int) and speed != 0:
+            self._speeds_after_clear += 1
+            if self._speeds_after_clear >= 2:
+                self.err = self.code
+
+
+def test_drive_fault_returning_stops_the_run() -> None:
+    """离合器故障清掉又出现时，本轮失败，后面的轮次不再跑。"""
+    clock = _Clock()
+    tested, load = _Motor(), _RelatchFault(0x2000)
+    cfg = BrakeTestConfig(
+        cycles=2,
+        pre_run_s=0.2,
+        run_time_min_s=0,
+        run_time_max_s=0,
+        stop_before_lock_s=0,
+        round_interval_s=0,
+        command_retry_delay_s=0,
+        keepalive_interval_s=0.1,
+        hold_slice_s=0.02,
+        clear_error_on_start=False,
+        clear_error_each_round=False,
+        clear_error_before_unlock=False,
+        overheat=OverheatConfig(enabled=False),
+    )
+    cycle = BrakeLockUnlockCycle(
+        MotorLink(tested, "被测", retries=1, retry_delay_s=0, sleep=clock.sleep),
+        MotorLink(load, "负载", retries=1, retry_delay_s=0, sleep=clock.sleep),
+        cfg, sleep=clock.sleep, clock=clock,
+    )
+    summary = StressRunner(cycle, 2, station="r3_brake_lock_unlock", interval_s=0).run()
+    assert summary.aborted
+    assert summary.executed == 1 and summary.failed == 1
+    assert summary.abort_reason is not None and "清掉后又出现" in summary.abort_reason
+    assert tested.brake == int(BrakeStateV2.CLOSED)
+
+
+def test_load_not_spinning_stops_the_run() -> None:
+    """对拖结束时负载反馈仍低于 10rpm，本轮失败并停止。正在转的不因此失败。"""
+    clock = _Clock()
+    tested, load = _Motor(), _Motor()
+    load.speed_fb = 0
+    cfg = BrakeTestConfig(
+        cycles=2,
+        pre_run_s=0,
+        run_time_min_s=0,
+        run_time_max_s=0,
+        stop_before_lock_s=0.3,
+        keepalive_interval_s=0,
+        hold_slice_s=0.02,
+        command_retry_delay_s=0,
+        clear_error_on_start=False,
+        clear_error_each_round=False,
+        clear_error_before_unlock=False,
+        overheat=OverheatConfig(enabled=False),
+    )
+    cycle = BrakeLockUnlockCycle(
+        MotorLink(tested, "被测", retries=1, retry_delay_s=0, sleep=clock.sleep),
+        MotorLink(load, "负载", retries=1, retry_delay_s=0, sleep=clock.sleep),
+        cfg, sleep=clock.sleep, clock=clock,
+    )
+    summary = StressRunner(cycle, 2, station="r3_brake_lock_unlock", interval_s=0).run()
+    assert summary.aborted and summary.executed == 1 and summary.failed == 1
+    assert summary.abort_reason is not None and "低于 10 rpm" in summary.abort_reason
+    assert tested.brake == int(BrakeStateV2.CLOSED)
 
 
 def test_sticky_load_error_does_not_stop_the_round() -> None:
@@ -216,6 +314,243 @@ def test_sticky_load_error_does_not_stop_the_round() -> None:
     assert "解锁成功" in result.detail
 
 
+def _hold_cfg(**overrides: Any) -> BrakeTestConfig:
+    """保压用例的短时序配置。电流 40 用来和前面的对拖电流分开。"""
+    fields: dict[str, Any] = {
+        "cycles": 1,
+        "pre_run_s": 0,
+        "run_time_min_s": 0,
+        "run_time_max_s": 0,
+        "stop_before_lock_s": 0,
+        "round_interval_s": 0,
+        "command_retry_delay_s": 0,
+        "clear_error_on_start": False,
+        "clear_error_each_round": False,
+        "clear_error_before_unlock": False,
+        "overheat": OverheatConfig(enabled=False),
+        "keepalive_interval_s": 0.2,
+        "hold_slice_s": 0.02,
+        "hold_after_lock_s": 0.3,
+        "hold_poll_s": 0.1,
+        "hold_current": 40,
+        "slip_rpm": 30,
+    }
+    fields.update(overrides)
+    return BrakeTestConfig(**fields)
+
+
+def _run_hold(tested: _Motor, load: _Motor, **overrides: Any) -> tuple[BrakeLockUnlockCycle, CycleResult]:
+    """用虚拟时钟跑一轮带保压的刹车测试。"""
+    clock = _Clock()
+    cfg = _hold_cfg(**overrides)
+    cycle = BrakeLockUnlockCycle(
+        MotorLink(tested, "被测", retries=1, retry_delay_s=0, sleep=clock.sleep),
+        MotorLink(load, "负载", retries=1, retry_delay_s=0, sleep=clock.sleep),
+        cfg, sleep=clock.sleep, clock=clock,
+    )
+    return cycle, cycle.run_cycle(1)
+
+
+class _SpeedSteps(_Motor):
+    """按 MOTOR_SPEED 的读取次序返回转速，用完后保持最后一个值。"""
+
+    def __init__(self, speeds: list[int]) -> None:
+        super().__init__()
+        self._speeds = speeds
+        self._n = 0
+
+    def read(self, reg: int, nums: int = 1, **_kw: Any) -> RegionDataV2:
+        data = super().read(reg, nums, **_kw)
+        if reg == RegV2.MOTOR_SPEED and self._speeds:
+            data.motor_speed = self._speeds[min(self._n, len(self._speeds) - 1)]
+            self._n += 1
+        return data
+
+
+class _StallOnHoldCurrent(_Motor):
+    """见到保压电流就报堵转，转速保持为 0。"""
+
+    def write(self, reg: int, fields: dict[str, Any], **kw: Any) -> None:
+        super().write(reg, fields, **kw)
+        if fields.get("target_current") == 40:
+            self.err = 1 << 2
+            self.speed_fb = 0
+
+
+class _OpenBrakeOnSecondRead(_Motor):
+    """上锁后的第一次刹车回读仍是闭合，从第二次起变成打开。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._locked = False
+        self._brake_reads = 0
+
+    def write(self, reg: int, fields: dict[str, Any], **kw: Any) -> None:
+        super().write(reg, fields, **kw)
+        if fields.get("run_mode") == int(ModeV2.LOCK):
+            self._locked = True
+
+    def read(self, reg: int, nums: int = 1, **_kw: Any) -> RegionDataV2:
+        data = super().read(reg, nums, **_kw)
+        if self._locked and reg == RegV2.BRAKE_STATE:
+            self._brake_reads += 1
+            if self._brake_reads >= 2:
+                data.brake_state = int(BrakeStateV2.OPENED)
+        return data
+
+
+class _BrakeFaultAfterLock(_Motor):
+    """进入锁车模式后报电磁刹车故障。"""
+
+    def write(self, reg: int, fields: dict[str, Any], **kw: Any) -> None:
+        super().write(reg, fields, **kw)
+        if fields.get("run_mode") == int(ModeV2.LOCK):
+            self.err = 1 << 11
+
+
+def test_stall_hold_passes_at_slip_threshold_despite_stall_fault() -> None:
+    """转速等于阈值不算打滑。负载报堵转只说明刹车吃到了力矩。"""
+    tested = _SpeedSteps([30])
+    load = _StallOnHoldCurrent()
+    cycle, result = _run_hold(tested, load)
+    assert result.passed, result.detail
+    assert "保压通过(峰值30rpm)" in result.detail
+    assert result.data["hold_ok"] is True
+    held = [fields for _reg, fields in load.writes if fields.get("target_current") == 40]
+    assert held
+    assert all(fields.get("target_speed") == 1000 for fields in held)
+    assert load.err == 1 << 2
+    assert cycle.lock_success == 1
+
+
+def test_stall_hold_fails_when_speed_stays_over_threshold() -> None:
+    """转速连续两拍超过阈值，本轮失败，但上锁本身仍算成功。随后先停负载。"""
+    trace: list[tuple[str, int]] = []
+    tested = _SpeedSteps([31])
+    tested.trace = trace
+    tested.name = "tested"
+    load = _Motor(trace, "load")
+    cycle, result = _run_hold(tested, load)
+    assert not result.passed
+    assert "保压失败" in result.detail
+    assert "31 rpm" in result.detail
+    assert cycle.lock_success == 1 and cycle.lock_attempts == 1
+    assert result.data["hold_ok"] is False
+    last_push = max(i for i, item in enumerate(trace) if item == ("load", 1000))
+    tail = trace[last_push + 1:]
+    assert tail.index(("load", 0)) < tail.index(("tested", 0))
+
+
+def test_one_speed_spike_does_not_fail_the_hold() -> None:
+    """单拍超速随后回到阈值以内，不判打滑。"""
+    tested = _SpeedSteps([200, 0])
+    _cycle, result = _run_hold(tested, _Motor())
+    assert result.passed, result.detail
+    assert result.data["hold_peak_rpm"] == 200
+
+
+def test_stall_hold_fails_when_brake_opens() -> None:
+    """保压过程中刹车离开闭合，立刻失败。"""
+    cycle, result = _run_hold(_OpenBrakeOnSecondRead(), _Motor())
+    assert not result.passed
+    assert "离开闭合" in result.detail
+    assert cycle.lock_success == 1
+
+
+def test_stall_hold_fails_on_brake_mechanism_fault() -> None:
+    """被测报出电磁刹车故障时，保压失败。堵转不走这条。"""
+    _cycle, result = _run_hold(_BrakeFaultAfterLock(), _Motor())
+    assert not result.passed
+    assert "电磁刹车故障" in result.detail
+
+
+def test_hold_rejects_zero_current_or_speed() -> None:
+    with pytest.raises(ConfigError, match="hold_current"):
+        BrakeTestConfig(hold_after_lock_s=1, hold_current=0)
+    with pytest.raises(ConfigError, match="hold_speed"):
+        BrakeTestConfig(hold_after_lock_s=1, hold_speed=0)
+    with pytest.raises(ConfigError, match="hold_after_lock_s"):
+        BrakeTestConfig(hold_after_lock_s=0.1, hold_poll_s=0.1)
+
+
+def test_three_consecutive_failures_stop_the_run() -> None:
+    """连续 3 轮失败停止；中间有一轮通过则重新计数。单轮判定不变。"""
+
+    class _Rounds:
+        def __init__(self, outcomes: list[bool]) -> None:
+            self.outcomes = outcomes
+            self.ran: list[int] = []
+            self.torn_down = False
+
+        def setup(self) -> None:
+            return None
+
+        def run_cycle(self, index: int) -> CycleResult:
+            self.ran.append(index)
+            passed = self.outcomes[index - 1]
+            return CycleResult(index, passed, "ok" if passed else "通信失败")
+
+        def teardown(self, summary: object) -> None:
+            self.torn_down = True
+
+    cfg = BrakeTestConfig()
+    isolated = _Rounds([False, True, False, False])
+    kept = StressRunner(
+        isolated, 4, station="r3_brake_lock_unlock",
+        max_consecutive_failures=cfg.max_consecutive_failures or None,
+    ).run()
+    assert not kept.aborted and isolated.ran == [1, 2, 3, 4] and isolated.torn_down
+
+    streak = _Rounds([False, False, False, True])
+    stopped = StressRunner(
+        streak, 4, station="r3_brake_lock_unlock",
+        max_consecutive_failures=cfg.max_consecutive_failures or None,
+    ).run()
+    assert stopped.aborted and stopped.abort_reason == "连续失败 3 轮"
+    assert streak.ran == [1, 2, 3] and streak.torn_down
+
+    with pytest.raises(ConfigError, match="max_consecutive_failures"):
+        BrakeTestConfig(max_consecutive_failures=-1)
+
+
+def test_three_comm_failures_on_one_motor_abort() -> None:
+    """同一台连续 3 次通信失败立即停止，不再把指令重试做完。另一台成功不清这台的计数。"""
+
+    class _Dead:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def write(self, *_args: object, **_kwargs: object) -> None:
+            self.calls += 1
+            raise HardwareError("无应答")
+
+    class _Ok:
+        def write(self, *_args: object, **_kwargs: object) -> None:
+            return None
+
+    dead = _Dead()
+    fuse = _CommFuse(3)
+    link = MotorLink(
+        dead, "负载电机", retries=5, retry_delay_s=0, sleep=lambda _s: None, on_result=fuse.bind("负载电机"),
+    )
+    with pytest.raises(TestAbort, match="负载电机连续通信失败 3 次"):
+        link.set_run_mode(4)
+    assert dead.calls == 3 and fuse.tripped
+
+    other = _CommFuse(3)
+    tested = MotorLink(
+        _Dead(), "被测电机", retries=1, retry_delay_s=0, sleep=lambda _s: None, on_result=other.bind("被测电机"),
+    )
+    load = MotorLink(
+        _Ok(), "负载电机", retries=1, retry_delay_s=0, sleep=lambda _s: None, on_result=other.bind("负载电机"),
+    )
+    assert tested.clear_error() is False
+    assert load.set_run_mode(4) is True
+    assert tested.clear_error() is False
+    with pytest.raises(TestAbort, match="被测电机连续通信失败 3 次"):
+        tested.clear_error()
+
+
 def test_overheat_requires_hysteresis() -> None:
     with pytest.raises(ConfigError, match="回差"):
         OverheatConfig(mos_recover=90, mos_limit=85)
@@ -224,10 +559,14 @@ def test_overheat_requires_hysteresis() -> None:
 def test_overheat_defaults_pause_until_both_temps_drop() -> None:
     """任一温度超限就暂停；两侧 MOSFET 和电机都低于恢复值才继续。"""
     settings = load_settings("r3_brake_lock_unlock", use_local=False, environ={})
-    shipped = settings.section("brake_test", BrakeTestConfig).overheat
+    brake = settings.section("brake_test", BrakeTestConfig)
+    assert brake.max_consecutive_failures == 3
+    shipped = brake.overheat
     assert shipped.enabled is True
     assert (shipped.mos_limit, shipped.mos_recover) == (85.0, 50.0)
     assert (shipped.motor_limit, shipped.motor_recover) == (150.0, 80.0)
+    assert brake.hold_after_lock_s == 2.0
+    assert (brake.hold_speed, brake.hold_current, brake.slip_rpm) == (1000, 20, 30)
 
     clock = _Clock()
     tested, load = _Motor(), _Motor()

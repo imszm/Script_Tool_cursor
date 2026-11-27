@@ -13,11 +13,17 @@
     负载: 速度归零，等到反馈转速 < 10rpm（最多 3s）；被测在此期间继续重发 -1000
     负载: 再补 3 帧速度 0
     被测: 清错 -> 运行模式 3 上锁 -> 等待 0.5s -> 读一次刹车，CLOSED 为成功
+    保压: 被测保持锁车，不再发转速。负载按配置的转速和电流顶住刹车。
+          转速连续两拍超过阈值、刹车离开 CLOSED，或被测出现电磁刹车/离合器故障，本轮失败。
+          堵转、过载、过流只说明刹车在受力，不单独判失败。保压时间为 0 时跳过，上锁判定不变。
 
 转速指令只发一次时电机会转一下就停，所以运行窗口里按参考脚本的周期重发。
+保压同样要按周期重发，否则负载顶一下就停，插梢盘上看不到持续扭矩。
 
 异常策略：单条指令的通信/协议失败按旧脚本语义重试并判定本轮结果；串口断开时
-重连一次，重连失败抛出 HardwareError 交由 StressRunner 终止测试。无论如何结束，
+重连一次，重连失败抛出 HardwareError 交由 StressRunner 终止测试。对拖结束时负载
+反馈转速仍低于 10rpm，或同一轮里驱动故障、母线电压异常清除后又出现，本轮失败并停止后续轮次。
+无论如何结束，
 teardown 都会把两台电机速度归零、按配置给被测电机上锁，串口由 :func:`run` 在 finally 中关闭。
 """
 
@@ -42,7 +48,7 @@ from ppx_testkit.exceptions import (
     ToolError,
 )
 from ppx_testkit.logger import RunContext, get_logger
-from ppx_testkit.profiles.r3 import R3, MotorLink
+from ppx_testkit.profiles.r3 import R3, MotorLink, format_mcu_error, is_drive_fault
 from ppx_testkit.settings import AppSettings
 from ppx_testkit.utils.timing import responsive_sleep
 
@@ -65,6 +71,12 @@ _POST_STOP_PULSES = 3
 _POST_STOP_GAP_S = 0.2
 #: 负载运行中错误码连续出现这么多次就结束本轮。
 _LOAD_ERROR_LIMIT = 3
+#: 保压转速要连续这么多拍超过 slip_rpm，单次抖动不判打滑。
+_SLIP_SAMPLES = 2
+#: 电磁刹车故障（bit11）和离合器故障（bit13）。出现在被测电机上视为刹车没守住。
+_BRAKE_MECH_MASK = (1 << 11) | (1 << 13)
+#: 堵转、过载、过流。保压时出现只说明力矩顶到了刹车上。
+_HOLD_TORQUE_MASK = (1 << 2) | (1 << 4) | (1 << 5)
 
 
 # ============================================================ 配置
@@ -127,7 +139,7 @@ class BrakeTestConfig:
     cycles: int = 1000
     round_interval_s: float = 3.0
     stop_on_fail: bool = False
-    max_consecutive_failures: int = 0  # 0 表示不按连续失败熔断
+    max_consecutive_failures: int = 3  # 同一台连续通信失败这么多次，或连续这么多轮失败，就停。0 表示不熔断
     clear_error_on_start: bool = True
     clear_error_each_round: bool = True  # 负载电机每轮清错
     clear_error_before_unlock: bool = True  # 被测电机解锁前读错误码，非 0 则清除
@@ -142,6 +154,15 @@ class BrakeTestConfig:
     verify_lock: bool = True
     lock_check_timeout_s: float = 1.0
     lock_poll_interval_s: float = 0.1
+    #: 上锁确认闭合后，负载继续顶刹车的时间。0 表示不测刚性，上锁判定与原来一致。
+    hold_after_lock_s: float = 2.0
+    #: 保压时负载目标转速。符号就是顶的方向，应与 load.speed 同号。
+    hold_speed: int = 1000
+    #: 保压电流，单位 0.1A。加大这个值就是加大插梢盘上的扭矩。
+    hold_current: int = 20
+    #: 反馈转速绝对值大于该值才算打滑。等于该值不算。
+    slip_rpm: int = 30
+    hold_poll_s: float = 0.1
     pre_run_s: float = _PRE_RUN_S
     run_time_min_s: float = 1.0
     run_time_max_s: float = 2.0
@@ -167,9 +188,24 @@ class BrakeTestConfig:
             raise ConfigError("brake_test 解锁/上锁检测超时必须 > 0")
         if self.hold_slice_s <= 0:
             raise ConfigError("brake_test.hold_slice_s 必须 > 0")
+        if self.hold_poll_s <= 0:
+            raise ConfigError("brake_test.hold_poll_s 必须 > 0")
+        if self.max_consecutive_failures < 0:
+            raise ConfigError("brake_test.max_consecutive_failures 不能为负数")
+        if self.slip_rpm < 0:
+            raise ConfigError("brake_test.slip_rpm 不能为负数")
+        if self.hold_current < 0:
+            raise ConfigError("brake_test.hold_current 不能为负数")
+        if self.hold_after_lock_s > 0 and self.hold_current <= 0:
+            raise ConfigError("brake_test.hold_current 在保压开启时必须 > 0")
+        if self.hold_after_lock_s > 0 and self.hold_speed == 0:
+            raise ConfigError("brake_test.hold_speed 在保压开启时不能为 0")
+        if self.hold_after_lock_s > 0 and self.hold_after_lock_s <= self.hold_poll_s * (_SLIP_SAMPLES - 1):
+            raise ConfigError("brake_test.hold_after_lock_s 必须长于一拍采样间隔，否则确认不了打滑")
         negatives = [n for n in ("round_interval_s", "command_retry_delay_s", "unlock_poll_interval_s",
                                  "lock_poll_interval_s", "pre_run_s", "run_time_min_s", "stop_before_lock_s",
-                                 "keepalive_interval_s", "reconnect_delay_s") if getattr(self, n) < 0]
+                                 "keepalive_interval_s", "reconnect_delay_s", "hold_after_lock_s")
+                     if getattr(self, n) < 0]
         if negatives:
             raise ConfigError(f"brake_test 以下时间参数不能为负数: {negatives}")
 
@@ -183,8 +219,88 @@ class _LoadRunAbort(Exception):
     """负载运行中错误码连续出现，结束本轮（内部控制流）。"""
 
 
+class _DriveFaultStop(Exception):
+    """负载没有转起来，或驱动故障、母线电压异常清除后又出现。本轮失败并停止后续轮次。"""
+
+
+class _CommFuse:
+    """同一台电机连续通信失败达到阈值时停止整次测试。
+
+    一次计数是一条指令在协议重试用尽之后仍失败。另一台电机的成功不会把这一台的计数清掉。
+    收尾期间暂停，避免停机指令再次触发熔断。
+    """
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.fails: dict[str, int] = {}
+        self.tripped = False
+        self._armed = True
+        self._paused = 0
+
+    def disarm(self) -> None:
+        """收尾开始后不再熔断。"""
+        self._armed = False
+
+    def pause(self) -> None:
+        """停机指令期间不计数。"""
+        self._paused += 1
+
+    def resume(self) -> None:
+        """停机指令结束。disarm 之后仍然不再熔断。"""
+        self._paused = max(0, self._paused - 1)
+
+    def bind(self, label: str) -> Callable[[bool], None]:
+        """给一台电机生成收发结果回调。
+
+        :param label: 电机名称，写入熔断原因。
+        :return: 供电机链路调用的回调，参数为该次收发是否成功。
+        """
+
+        def note(ok: bool) -> None:
+            self._note(label, ok)
+
+        return note
+
+    def _note(self, label: str, ok: bool) -> None:
+        """记录一台电机的一次收发。达到阈值时抛出 :class:`TestAbort`。
+
+        :param label: 电机名称。
+        :param ok: 该次收发是否成功。
+        :return: 无。
+        """
+        if not self._armed or self._paused or self.limit <= 0:
+            return
+        if ok:
+            self.fails[label] = 0
+            return
+        count = self.fails.get(label, 0) + 1
+        self.fails[label] = count
+        if count >= self.limit:
+            self.tripped = True
+            self._armed = False
+            raise TestAbort(f"{label}连续通信失败 {count} 次")
+
+
+def _brake_mech_fault(code: int | None) -> bool:
+    """被测电机是否报了电磁刹车故障或离合器故障。
+
+    堵转、过载、过流不算。那些位在保压里只说明力矩已经顶到刹车上。
+
+    :param code: ``mcu_errcode`` 原值。没读到或为 0 时返回 False。
+    :return: 含 bit11 或 bit13 时为 True。
+    """
+    if not code:
+        return False
+    return bool(int(code) & 0xFFFFFFFF & _BRAKE_MECH_MASK)
+
+
 def _fmt_err(err: int | None) -> str:
-    return f"0x{err:X}" if err is not None else "读取失败"
+    """把故障码格式化成带中文位名的说明。
+
+    :param err: ``mcu_errcode`` 原值。``None`` 表示通信没读到。
+    :return: 例如 ``0x2000（离合器故障）``；读失败时为 ``读取失败``。
+    """
+    return format_mcu_error(err)
 
 
 # ============================================================ 压测循环
@@ -198,10 +314,12 @@ class BrakeLockUnlockCycle:
         sleep: Callable[[float], None] = responsive_sleep,
         clock: Callable[[], float] = time.monotonic,
         rng: random.Random | None = None,
+        comm_fuse: _CommFuse | None = None,
     ) -> None:
         self.tested = tested
         self.load = load
         self.cfg = cfg
+        self._fuse = comm_fuse or _CommFuse(0)
         self._sleep = sleep
         self._clock = clock
         self._rng = rng or random.Random()
@@ -220,6 +338,12 @@ class BrakeLockUnlockCycle:
         self._load_error_streak = 0
         self._load_seen_zero = False
         self._load_sticky_logged = False
+        self._drive_fault_cleared = False
+        self._slip_streak = 0
+        self._slip_who = ""
+        self._slip_speed = 0
+        self._hold_torque_logged = False
+        self._saw_closed = False
 
     # ------------------------------------------------------------ StressCycle
     def setup(self) -> None:
@@ -232,6 +356,7 @@ class BrakeLockUnlockCycle:
         row: dict[str, Any] = {"index": index}
         if self.cfg.overheat.enabled:
             self._precheck_temperature()
+        abort_reason: str | None = None
         try:
             passed, detail = self._round(row)
         except _OverheatInterrupt as exc:
@@ -241,14 +366,22 @@ class BrakeLockUnlockCycle:
             self._stop_all(lock=True)
             passed, detail = False, f"超温中断: {exc}"
             row["overheat"] = True
+        except _DriveFaultStop as exc:
+            log.error("%s，停止测试", exc)
+            self._stop_all(lock=True)
+            passed, detail = False, str(exc)
+            abort_reason = str(exc)
         row["verdict"] = "PASS" if passed else "FAIL"
         row["detail"] = detail
         row.update({f"{k}_temp": f"{v[0]}/{v[1]}" for k, v in self.last_temps.items()})
         self.rows.append(row)
         self._log_rates(index)
-        return CycleResult(index=index, passed=passed, detail=detail, data=row)
+        return CycleResult(
+            index=index, passed=passed, detail=detail, data=row, abort_reason=abort_reason,
+        )
 
     def teardown(self, summary: RunSummary) -> None:
+        self._fuse.disarm()
         log.info(">>> 收尾：双机速度归零%s", "，被测电机上锁" if self.cfg.lock_on_teardown else "")
         self._stop_all(lock=self.cfg.lock_on_teardown)
         summary.extra.update(self.stats())
@@ -289,12 +422,14 @@ class BrakeLockUnlockCycle:
             return False, str(exc)
 
     def _zero_both(self) -> None:
-        """把两台电机的目标转速清成 0。通信失败只记日志。
+        """把两台电机的目标转速清成 0。先停负载，它是保压时的扭矩来源。
+
+        通信失败只记日志。
 
         :return: 无。
         """
         cfg = self.cfg
-        for link in (self.tested, self.load):
+        for link in (self.load, self.tested):
             try:
                 link.set_speed(0, cfg.stop_accel, 0, retry=False)
             except ToolError as exc:
@@ -312,7 +447,7 @@ class BrakeLockUnlockCycle:
         self._sleep(_PREP_SETTLE_S)
         err = load.read_error_code()
         if err:
-            log.warning("负载初始错误码 0x%X，再清一次", err)
+            log.warning("负载初始错误码 %s，再清一次", _fmt_err(err))
             load.clear_error()
         self._sleep(_PREP_SETTLE_S)
 
@@ -327,6 +462,7 @@ class BrakeLockUnlockCycle:
         self._load_error_streak = 0
         self._load_seen_zero = False
         self._load_sticky_logged = False
+        self._drive_fault_cleared = False
         self._prepare_load()
 
         log.info(">>> 负载切换到推行模式")
@@ -374,11 +510,17 @@ class BrakeLockUnlockCycle:
 
         lock_ok, lock_detail = self._lock(row)
         row["lock_ok"] = lock_ok
+        if not lock_ok:
+            self._zero_both()
+            return False, f"上锁失败: {lock_detail}"
+        self.lock_success += 1
+        hold_ok, hold_detail = self._stall_hold(row)
         self._zero_both()
-        if lock_ok:
-            self.lock_success += 1
-            return True, f"{unlock_detail}; {lock_detail}"
-        return False, f"上锁失败: {lock_detail}"
+        if not hold_ok:
+            return False, f"保压失败: {hold_detail}"
+        if cfg.hold_after_lock_s > 0:
+            return True, f"{unlock_detail}; {lock_detail}; {hold_detail}"
+        return True, f"{unlock_detail}; {lock_detail}"
 
     def _settle_before_mode(self, link: MotorLink) -> None:
         """模式指令前清错并等待 0.2 秒。参考脚本每次切模式都这样做。
@@ -424,10 +566,15 @@ class BrakeLockUnlockCycle:
         row["unlock_brake"] = brk
         return False, f"错误码={_fmt_err(err)}, 刹车状态={brk}"
 
-    def _lock_command(self) -> bool:
+    def _lock_command(self, *, retry: bool = True) -> bool:
+        """给被测电机上锁。``retry=False`` 时只发一帧，用于通信已经中断后的收尾。
+
+        :param retry: 是否按配置重试。
+        :return: 指令是否成功。
+        """
         if self.cfg.lock_method == "brake_reg":
-            return self.tested.write_brake(BrakeStateV2.CLOSED)
-        return self.tested.set_run_mode(ModeV2.LOCK)
+            return self.tested.write_brake(BrakeStateV2.CLOSED, retry=retry)
+        return self.tested.set_run_mode(ModeV2.LOCK, retry=retry)
 
     def _stopped(self, profile: MotorProfile) -> MotorProfile:
         """同一运行模式下的零转速配置，用来把已经停下的电机保持在 0。
@@ -441,9 +588,11 @@ class BrakeLockUnlockCycle:
         """结束对拖：负载速度归零并等待转速回落，被测继续重发对拖转速。
 
         参考脚本先发一帧速度 0，轮询反馈转速直到低于 10rpm 或超时，再补 3 帧速度 0。
-        等待期间不再给负载发运行转速。``stop_before_lock_s`` 为 0 时只发一帧归零。
+        等待期间不再给负载发运行转速。``stop_before_lock_s`` 为 0 时只发一帧归零，不判断转速。
+        归零后第一次读到的转速仍低于 10rpm 时，视为对拖期间没有转起来。
 
         :return: 无。
+        :raises _DriveFaultStop: 对拖结束时负载反馈转速仍低于停稳阈值。
         """
         cfg = self.cfg
         self.load.set_speed(0, cfg.stop_accel, 0)
@@ -453,12 +602,20 @@ class BrakeLockUnlockCycle:
         log.info(">>> 负载减速，被测保持 %d rpm，最多等待 %.1fs", cfg.tested.speed, cfg.stop_before_lock_s)
         start = self._clock()
         stopped = False
+        saw_speed = False
         while self._clock() - start < cfg.stop_before_lock_s:
             speed = self.load.read_motor_speed()
-            if speed is not None and abs(speed) < _LOAD_STOPPED_RPM:
-                log.info("负载转速已回落到 %d rpm", speed)
-                stopped = True
-                break
+            if speed is not None:
+                if not saw_speed:
+                    saw_speed = True
+                    if abs(speed) < _LOAD_STOPPED_RPM:
+                        raise _DriveFaultStop(
+                            f"对拖结束时负载转速 {speed} rpm，低于 {_LOAD_STOPPED_RPM} rpm",
+                        )
+                elif abs(speed) < _LOAD_STOPPED_RPM:
+                    log.info("负载转速已回落到 %d rpm", speed)
+                    stopped = True
+                    break
             remaining = cfg.stop_before_lock_s - (self._clock() - start)
             self._hold(min(0.1, remaining), tested_run)
         if not stopped:
@@ -507,17 +664,138 @@ class BrakeLockUnlockCycle:
         log.error("刹车状态异常: %s，上锁失败", brk)
         return False, f"刹车状态={brk}"
 
+    def _stall_hold(self, row: dict[str, Any]) -> tuple[bool, str]:
+        """锁死后让负载顶住刹车，看插梢盘会不会打滑。
+
+        被测停在锁车模式，这段时间不给它发转速。负载按 ``hold_speed`` / ``hold_current``
+        周期重发。转速连续两拍超过 ``slip_rpm``、刹车离开闭合，或被测报出刹车/离合器故障，
+        本轮失败。堵转、过载、过流不单独判失败。
+
+        :param row: 写入 ``hold_ok`` 和 ``hold_peak_rpm``。保压关闭时不写。
+        :return: (是否守住, 说明)。关闭保压时视为通过。
+        """
+        cfg = self.cfg
+        if cfg.hold_after_lock_s <= 0:
+            return True, "未保压"
+        speed = cfg.hold_speed
+        current = cfg.hold_current
+        accel = cfg.load.accel
+        log.info(
+            ">>> 刹车保压 %.1fs：负载 %d rpm / %.1fA，连续 %d 拍超过 %d rpm 视为打滑",
+            cfg.hold_after_lock_s, speed, current / 10, _SLIP_SAMPLES, cfg.slip_rpm,
+        )
+        self._slip_streak = 0
+        self._slip_who = ""
+        self._slip_speed = 0
+        self._hold_torque_logged = False
+        self._saw_closed = False
+        interval = cfg.keepalive_interval_s if cfg.keepalive_interval_s > 0 else cfg.hold_poll_s
+        end = self._clock() + cfg.hold_after_lock_s
+        next_cmd = self._clock()
+        next_sample = self._clock()
+        next_temp = self._clock()
+        peak = 0
+        saw_speed = False
+        sent = False
+        reason: str | None = None
+        while self._clock() < end:
+            now = self._clock()
+            if now >= next_cmd:
+                if self.load.set_speed(speed, accel, current, retry=False):
+                    sent = True
+                next_cmd = now + interval
+            if now >= next_sample:
+                sample, why = self._observe_hold()
+                if sample is not None:
+                    saw_speed = True
+                    peak = max(peak, sample)
+                if why:
+                    reason = why
+                    break
+                next_sample = now + cfg.hold_poll_s
+            if cfg.overheat.enabled and now >= next_temp:
+                self._check_overheat()
+                next_temp = now + cfg.overheat.check_interval_s
+            self._sleep(min(cfg.hold_slice_s, max(0.0, end - self._clock())))
+        row["hold_peak_rpm"] = peak
+        if reason:
+            row["hold_ok"] = False
+            log.error("保压失败：%s", reason)
+            return False, reason
+        if not sent:
+            row["hold_ok"] = False
+            return False, "保压转速没有发出"
+        if not saw_speed:
+            row["hold_ok"] = False
+            return False, "保压期间没有读到转速"
+        if not self._saw_closed:
+            row["hold_ok"] = False
+            return False, "保压期间没有读到闭合的刹车"
+        row["hold_ok"] = True
+        log.info("保压通过，峰值转速 %d rpm", peak)
+        return True, f"保压通过(峰值{peak}rpm)"
+
+    def _observe_hold(self) -> tuple[int | None, str | None]:
+        """读一次被测刹车、被测故障和两侧转速。
+
+        :return: (本拍转速绝对值的最大值, 失败说明)。没读到转速时第一个值为 None。
+                 没有失败时说明为 None。等于 ``slip_rpm`` 不算打滑。
+        """
+        cfg = self.cfg
+        brake = self.tested.read_brake_state()
+        if brake is not None and brake != BrakeStateV2.CLOSED:
+            return None, f"刹车离开闭合({brake})"
+        if brake == BrakeStateV2.CLOSED:
+            self._saw_closed = True
+        err = self.tested.read_error_code()
+        if _brake_mech_fault(err):
+            return None, f"被测刹车故障 {_fmt_err(err)}"
+        self._note_hold_torque(self.load.read_error_code())
+        peak: int | None = None
+        over = False
+        for link in (self.tested, self.load):
+            speed = link.read_motor_speed()
+            if speed is None:
+                continue
+            magnitude = abs(speed)
+            peak = magnitude if peak is None else max(peak, magnitude)
+            if magnitude > cfg.slip_rpm:
+                over = True
+                self._slip_who = link.label
+                self._slip_speed = speed
+        if over:
+            self._slip_streak += 1
+            if self._slip_streak >= _SLIP_SAMPLES:
+                return peak, f"{self._slip_who}转速 {self._slip_speed} rpm，超过 {cfg.slip_rpm} rpm"
+        elif peak is not None:
+            self._slip_streak = 0
+        return peak, None
+
+    def _note_hold_torque(self, err: int | None) -> None:
+        """堵转、过载或过流只记一笔，不结束保压。
+
+        :param err: 负载电机故障码。没读到时忽略。
+        :return: 无。
+        """
+        if self._hold_torque_logged or not err:
+            return
+        if int(err) & 0xFFFFFFFF & _HOLD_TORQUE_MASK:
+            log.info("%s保压中出现 %s，转速没爬起来就继续", self.load.label, _fmt_err(err))
+            self._hold_torque_logged = True
+
     # ------------------------------------------------------------ 运行保持 / 超温
     def _send_speed(self, link: MotorLink, prof: MotorProfile, *, retry: bool) -> bool:
         """下发转速。负载在运行转速下若读到错误码就清掉并重发。
 
         启动前就存在、清除后仍在的错误码只记录，不结束本轮。曾经读到 0 之后又连续
-        出现的错误码达到上限时抛出 :class:`_LoadRunAbort`。
+        出现的错误码达到上限时抛出 :class:`_LoadRunAbort`。驱动故障或母线电压异常在本轮
+        已经清除过又出现时，抛出 :class:`_DriveFaultStop`。
 
         :param link: 目标电机。
         :param prof: 转速、加速度和电流。
         :param retry: 为 True 时按配置重试这一帧。
         :return: 转速帧是否发出成功。
+        :raises _DriveFaultStop: 本轮驱动故障或母线电压异常清除后又出现。
         """
         ok = link.set_speed(prof.speed, prof.accel, prof.current, retry=retry)
         if link is not self.load or prof.speed == 0:
@@ -527,7 +805,9 @@ class BrakeLockUnlockCycle:
             self._load_seen_zero = True
             self._load_error_streak = 0
             return ok
-        log.warning("负载运行中错误码 0x%X，自动清除", err)
+        if is_drive_fault(err) and self._drive_fault_cleared:
+            raise _DriveFaultStop(f"负载故障清掉后又出现: {_fmt_err(err)}")
+        log.warning("负载运行中错误码 %s，自动清除", _fmt_err(err))
         link.clear_error()
         self._sleep(0.1)
         link.set_speed(prof.speed, prof.accel, prof.current, retry=False)
@@ -535,10 +815,12 @@ class BrakeLockUnlockCycle:
         if not again:
             self._load_seen_zero = True
             self._load_error_streak = 0
+            if is_drive_fault(err):
+                self._drive_fault_cleared = True
             return ok
         if not self._load_seen_zero:
             if not self._load_sticky_logged:
-                log.warning("负载错误码 0x%X 清除后仍在，继续本轮", again)
+                log.warning("负载错误码 %s 清除后仍在，继续本轮", _fmt_err(again))
                 self._load_sticky_logged = True
             return ok
         self._load_error_streak += 1
@@ -682,28 +964,37 @@ class BrakeLockUnlockCycle:
             self._sleep(oh.cooldown_poll_s)
 
     def _stop_all(self, *, lock: bool) -> None:
-        """尽力把双机恢复到安全状态，任何异常只记录。"""
-        for link in (self.tested, self.load):
-            for _ in range(3):
-                try:
-                    if link.set_speed(0, self.cfg.stop_accel, 0, retry=False):
+        """尽力把双机恢复到安全状态，任何异常只记录。
+
+        先停负载，再停被测。通信熔断已经发生时，每台只试一次零速和一次上锁。
+        """
+        quick = self._fuse.tripped
+        self._fuse.pause()
+        try:
+            for link in (self.load, self.tested):
+                for _ in range(1 if quick else 3):
+                    try:
+                        if link.set_speed(0, self.cfg.stop_accel, 0, retry=False):
+                            break
+                    except ToolError as exc:
+                        log.error("%s停机失败: %s", link.label, exc)
                         break
+                    self._sleep(0.1)
+            if lock:
+                try:
+                    self._lock_command(retry=not quick)
                 except ToolError as exc:
-                    log.error("%s停机失败: %s", link.label, exc)
-                    break
-                self._sleep(0.1)
-        if lock:
-            try:
-                self._lock_command()
-            except ToolError as exc:
-                log.error("%s上锁失败（请人工确认刹车状态）: %s", self.tested.label, exc)
+                    log.error("%s上锁失败（请人工确认刹车状态）: %s", self.tested.label, exc)
+        finally:
+            self._fuse.resume()
 
 
 # ============================================================ 应用入口
 CodecFactory = Callable[[Path], Any]
 
 REPORT_COLUMNS = ["index", "verdict", "detail", "load_started", "unlock_ok", "unlock_ms", "unlock_err",
-                  "unlock_brake", "run_time_s", "lock_ok", "lock_brake", "overheat", "tested_temp", "load_temp"]
+                  "unlock_brake", "run_time_s", "lock_ok", "lock_brake", "hold_ok", "hold_peak_rpm",
+                  "overheat", "tested_temp", "load_temp"]
 
 
 def _default_codec(dll_path: Path) -> Any:
@@ -754,25 +1045,33 @@ def run(
         load_tr = open_serial(settings, "load", exclude=[tested_tr.port], factory=serial_factory)
         hw.enter_resource(load_tr)
 
+        fuse = _CommFuse(cfg.max_consecutive_failures)
+
         def _link(codec: Any, transport: Any, label: str, name: str) -> MotorLink:
             client = build_region_client(
                 codec, transport, dev_id=proto.dev_id, rx_timeout_s=proto.rx_timeout_s,
                 retries=proto.retries, retry_delay_s=proto.retry_delay_s, name=name,
             )
             return MotorLink(client, label, retries=cfg.command_retries, retry_delay_s=cfg.command_retry_delay_s,
-                             reconnect_delay_s=cfg.reconnect_delay_s, sleep=sleep)
+                             reconnect_delay_s=cfg.reconnect_delay_s, sleep=sleep, on_result=fuse.bind(label))
 
         cycle = BrakeLockUnlockCycle(
             _link(tested_codec, tested_tr, "被测电机", "tested"),
             _link(load_codec, load_tr, "负载电机", "load"),
-            cfg, sleep=sleep, clock=clock, rng=rng,
+            cfg, sleep=sleep, clock=clock, rng=rng, comm_fuse=fuse,
         )
         log.info(
-            "电磁刹车解锁/上锁成功率测试：被测 %s | 负载 %s | 目标 %d 轮 | 超温保护 %s | 转速重发 %s",
+            "电磁刹车解锁/上锁成功率测试：被测 %s | 负载 %s | 目标 %d 轮 | 连续通信失败熔断 %s | 超温保护 %s | 转速重发 %s",
             tested_tr.port, load_tr.port, cfg.cycles,
+            f"每台 {cfg.max_consecutive_failures} 次" if cfg.max_consecutive_failures else "关闭",
             "开启" if cfg.overheat.enabled else "关闭",
             f"每 {cfg.keepalive_interval_s:g}s" if cfg.keepalive_interval_s > 0 else "关闭",
         )
+        if cfg.hold_after_lock_s > 0:
+            log.info(
+                "锁死后保压 %.1fs：负载 %d rpm / %.1fA，转速连续 %d 拍超过 %d rpm 判打滑",
+                cfg.hold_after_lock_s, cfg.hold_speed, cfg.hold_current / 10, _SLIP_SAMPLES, cfg.slip_rpm,
+            )
 
         def _safe_motors() -> None:
             """串口关闭前把双机速度归零。teardown 已做完时不再重复发令。"""

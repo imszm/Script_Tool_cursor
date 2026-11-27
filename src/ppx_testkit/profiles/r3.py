@@ -79,6 +79,106 @@ _motor_log = logging.getLogger("ppx_testkit.core.protocol.region_v2_motor")
 
 CLR_ERRCODE_BIT = int(RtSetting.CLR_ERRCODE)
 
+# mcu_errcode 低 16 位是 WARNING_MOTOR_FLG，高 16 位是 WARNING_BOARD_FLG。
+# 板级 bit4 在开发发来的结构体里没有名字。
+_MOTOR_WARNING_BITS: dict[int, str] = {
+    0: "电机温度过高",
+    1: "电机温度过低",
+    2: "堵转",
+    3: "缺相",
+    4: "过载",
+    5: "过流",
+    6: "传感器故障",
+    7: "母线过流",
+    8: "相电流零偏",
+    9: "硬件相过流",
+    10: "传感器初始化失败",
+    11: "电磁刹车故障",
+    12: "参数错误",
+    13: "离合器故障",
+}
+_BOARD_WARNING_BITS: dict[int, str] = {
+    0: "板温过高",
+    1: "板温过低",
+    2: "母线电压过高",
+    3: "母线电压过低",
+    5: "通信故障",
+    6: "空转",
+}
+#: 这些位置位时驱动没有在正常出力。温度、传感器和电磁刹车位不在这里。
+_DRIVE_FAULT_BITS = frozenset({2, 3, 4, 5, 7, 8, 9, 12, 13, 18, 19})
+
+
+def _mcu_error_label(bit: int) -> tuple[str, bool]:
+    """返回这一位的中文名，以及名称后是否还要附上 bit 号。
+
+    :param bit: 0~31。低 16 位对应电机告警，高 16 位对应板级告警。
+    :return: (名称, 是否附带 bit 号)。表里没有名字的位附带 bit 号。
+    """
+    if bit < 16:
+        named = _MOTOR_WARNING_BITS.get(bit)
+        if named is not None:
+            return named, False
+        return "未定义", True
+    board_bit = bit - 16
+    named = _BOARD_WARNING_BITS.get(board_bit)
+    if named is not None:
+        return named, False
+    if board_bit == 4:
+        return "未命名", True
+    return "未定义", True
+
+
+def format_mcu_error(code: int | None) -> str:
+    """把 ``mcu_errcode`` 格式化成日志和报告用的说明。
+
+    低 16 位按 ``WARNING_MOTOR_FLG``、高 16 位按 ``WARNING_BOARD_FLG`` 解码。
+    多位同时置位时按 bit31 到 bit0 排列。
+
+    :param code: 寄存器原值。``None`` 表示这次没读到。
+    :return: ``0x0``、``读取失败``，或 ``0x2000（离合器故障）``。
+    """
+    if code is None:
+        return "读取失败"
+    value = int(code) & 0xFFFFFFFF
+    if value == 0:
+        return "0x0"
+    order: list[str] = []
+    bits_of: dict[str, list[int]] = {}
+    show_of: dict[str, bool] = {}
+    for bit in range(31, -1, -1):
+        if value & (1 << bit) == 0:
+            continue
+        label, show_bit = _mcu_error_label(bit)
+        if label not in bits_of:
+            order.append(label)
+            bits_of[label] = []
+            show_of[label] = show_bit
+        bits_of[label].append(bit)
+    parts: list[str] = []
+    for label in order:
+        bits = bits_of[label]
+        if not show_of[label]:
+            parts.append(label)
+            continue
+        shown = ",".join(f"bit{b}" for b in bits)
+        parts.append(f"{label} {shown}")
+    return f"0x{value:X}（{'，'.join(parts)}）"
+
+
+def is_drive_fault(code: int) -> bool:
+    """判断故障码是否包含驱动故障或母线电压异常。
+
+    驱动故障包括堵转、缺相、过载、过流、母线过流、相电流零偏、硬件相过流、
+    参数错误和离合器故障。母线电压过高和过低都算。温度、传感器、电磁刹车、
+    通信和空转不算。
+
+    :param code: ``mcu_errcode`` 原值。
+    :return: 含上述位时为 True。
+    """
+    value = int(code) & 0xFFFFFFFF
+    return any(value & (1 << bit) for bit in _DRIVE_FAULT_BITS)
+
 
 class RegionClientLike(Protocol):
     """电机门面依赖的 RegionClient 子集。"""
@@ -163,6 +263,7 @@ class MotorLink:
         retry_delay_s: float = 0.1,
         reconnect_delay_s: float = 0.5,
         sleep: Callable[[float], None] = responsive_sleep,
+        on_result: Callable[[bool], None] | None = None,
     ) -> None:
         self.client = client
         self.label = label
@@ -170,6 +271,8 @@ class MotorLink:
         self.retry_delay_s = retry_delay_s
         self.reconnect_delay_s = reconnect_delay_s
         self._sleep = sleep
+        # 一次收发结束后通知。True 为成功。回调可以抛出 TestAbort 来停掉后续重试。
+        self._on_result = on_result
 
     def _reconnect(self, exc: SerialDisconnectedError) -> None:
         if not has_reconnect(self.client):
@@ -178,14 +281,28 @@ class MotorLink:
         call_reconnect(self.client, self.reconnect_delay_s)  # 失败抛出 SerialOpenError，由上层终止测试
         _motor_log.info("%s串口重连成功", self.label)
 
+    def _report(self, ok: bool) -> None:
+        """通知一次收发结果。回调抛出的异常原样上抛，用来打断后续重试。
+
+        :param ok: 这一次收发是否成功。
+        :return: 无。
+        """
+        if self._on_result is not None:
+            self._on_result(ok)
+
     def _try(self, desc: str, fn: Callable[[], Any]) -> tuple[bool, Any]:
         try:
-            return True, fn()
+            value = fn()
         except SerialDisconnectedError as exc:
             self._reconnect(exc)
+            self._report(False)
+            return False, None
         except (HardwareError, ProtocolError) as exc:
             _motor_log.warning("%s %s 失败: %s", self.label, desc, exc)
-        return False, None
+            self._report(False)
+            return False, None
+        self._report(True)
+        return True, value
 
     def command(self, desc: str, fn: Callable[[], Any]) -> bool:
         """执行一条指令，失败时按 retries 重试。返回是否最终成功。"""
@@ -208,12 +325,16 @@ class MotorLink:
         )
         return ok
 
-    def set_run_mode(self, mode: int) -> bool:
-        """切换运行模式。"""
-        return self.command(
-            f"切换模式{mode}",
-            lambda: write_run_mode(self.client, mode, label=f"{self.label}模式{mode}"),
-        )
+    def set_run_mode(self, mode: int, *, retry: bool = True) -> bool:
+        """切换运行模式。``retry=False`` 时只尝试一次，用于已经判定通信中断后的收尾。"""
+        desc = f"切换模式{mode}"
+
+        def action() -> Any:
+            return write_run_mode(self.client, mode, label=f"{self.label}模式{mode}")
+
+        if retry:
+            return self.command(desc, action)
+        return self._try(desc, action)[0]
 
     def set_speed(self, speed: int, accel: int, current: int, *, retry: bool = True) -> bool:
         """下发转速、加速度和电流。``retry=False`` 时只尝试一次。"""
@@ -226,12 +347,16 @@ class MotorLink:
             return self.command(desc, _do)
         return self._try(desc, _do)[0]
 
-    def write_brake(self, state: int) -> bool:
-        """写刹车状态。"""
-        return self.command(
-            f"写刹车状态{state}",
-            lambda: write_brake_state(self.client, state, label=f"{self.label}刹车{state}"),
-        )
+    def write_brake(self, state: int, *, retry: bool = True) -> bool:
+        """写刹车状态。``retry=False`` 时只尝试一次。"""
+        desc = f"写刹车状态{state}"
+
+        def action() -> Any:
+            return write_brake_state(self.client, state, label=f"{self.label}刹车{state}")
+
+        if retry:
+            return self.command(desc, action)
+        return self._try(desc, action)[0]
 
     def read_motor_speed(self) -> int | None:
         """读取反馈转速，单位 rpm。通信失败返回 None。"""

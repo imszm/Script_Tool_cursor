@@ -11,11 +11,14 @@ from ppx_testkit.exit_codes import EXIT_CONFIG, EXIT_FAIL, EXIT_HARDWARE, EXIT_I
 
 @dataclass
 class CycleResult:
+    """一轮的结果。``abort_reason`` 非空时，这一轮记入失败后不再继续后面的轮次。"""
+
     index: int
     passed: bool
     detail: str = ""
     duration_s: float = 0.0
     data: dict[str, Any] = field(default_factory=dict)
+    abort_reason: str | None = None
 
 
 @dataclass

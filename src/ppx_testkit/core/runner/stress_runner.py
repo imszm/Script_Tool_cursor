@@ -90,6 +90,8 @@ class StressRunner:
                     log.error("第 %d 轮 FAIL: %s | 累计通过率 %.2f%% (%d/%d)",
                               i, result.detail, s.pass_rate, s.passed, s.executed)
                 self._checkpoint(result)
+                if result.abort_reason:
+                    raise TestAbort(result.abort_reason)
                 if not result.passed:
                     if self.stop_on_fail:
                         raise TestAbort(f"第 {i} 轮失败: {result.detail}", keep_power=self.fail_keeps_power)

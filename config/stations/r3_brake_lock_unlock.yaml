@@ -4,7 +4,8 @@
 #   ppx-test run r3_brake_lock_unlock --port tested=COM10 --port load=COM11
 station: r3_brake_lock_unlock
 app: motor.brake_lock_unlock
-description: R3 电磁刹车解锁/上锁（单线程顺序执行；超温保护默认开启，降温后继续）
+description: R3 电磁刹车解锁/上锁。锁死后负载顶住刹车，看插梢盘会不会打滑
+caution: 上锁成功后，负载会按 hold_current 堵转顶刹车。加大这个电流前，先确认插梢和联轴器承受得住。
 
 serial:
   tested:                       # 被测电机 MCB
@@ -33,7 +34,7 @@ brake_test:
   cycles: 1000
   round_interval_s: 3.0
   stop_on_fail: false
-  max_consecutive_failures: 0   # 0 = 不按连续失败熔断
+  max_consecutive_failures: 3   # 同一台电机连续 3 次通信失败即停止；也按连续 3 轮失败停止。0 = 不熔断
   clear_error_on_start: true
   clear_error_each_round: true  # 负载电机每轮清错
   clear_error_before_unlock: true
@@ -50,6 +51,14 @@ brake_test:
   verify_lock: true             # 上锁后回读刹车状态==CLOSED（原版校验，优化版未校验）
   lock_check_timeout_s: 1.0
   lock_poll_interval_s: 0.1
+
+  # 刹车已闭合之后再顶。hold_current 单位 0.1A，20 = 2.0A，与对拖时的负载电流相同。
+  # 要加大插梢盘上的扭矩，只改 hold_current。转速连续两拍超过 slip_rpm 才算打滑。
+  hold_after_lock_s: 2.0
+  hold_speed: 1000              # 与 load.speed 同号
+  hold_current: 20
+  slip_rpm: 30                  # 等于 30rpm 不算打滑
+  hold_poll_s: 0.1
 
   pre_run_s: 0.5                # 负载脚本循环是 0.5s，每 0.1s 重发 1000rpm；第一帧先发 100rpm
   run_time_min_s: 1.0           # 解锁后双机反向对拖，区间内随机
