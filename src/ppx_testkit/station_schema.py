@@ -123,6 +123,7 @@ def _registry() -> dict[str, AppSchema]:
     from ppx_testkit.apps.pctool.inspect_controls import InspectConfig
     from ppx_testkit.apps.pctool.l5_upgrade_stress import StepStressConfig
     from ppx_testkit.apps.pctool.mouse_locate import LocateConfig
+    from ppx_testkit.apps.pctool.p3_ccb_smt import P3CcbSmtConfig
     from ppx_testkit.apps.pctool.ppx_scan_stress import PpxScanStressConfig
     from ppx_testkit.apps.pctool.upgrade_log_stress import UpgradeLogConfig
     from ppx_testkit.apps.pctool.w3_pctool_stress import W3StressConfig
@@ -241,6 +242,9 @@ def _registry() -> dict[str, AppSchema]:
         ),
         "pctool.barcode_type_loop": AppSchema(
             sections=(SectionRule("type_loop", TypeLoopConfig, required=False),),
+        ),
+        "pctool.p3_ccb_smt": AppSchema(
+            sections=(SectionRule("stress", P3CcbSmtConfig, required=False),),
         ),
         "calculators.speed_calc": AppSchema(
             sections=(SectionRule("speed_calc", SpeedCalcConfig, required=False),),

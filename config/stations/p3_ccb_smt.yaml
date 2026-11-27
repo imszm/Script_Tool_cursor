@@ -1,0 +1,27 @@
+# P3 CCB SMT 上位机：把光标点进序列号框后，键入序列号并回车。
+# 右下角大字变成「通过」或「不通过」后立刻下一轮，最长从回车起等 90 秒。
+# 旁边的「通过: N」会滞后，不拿来判断。没看到「测试中」之前，残留的上一轮结果也不算。
+# 序列号从 sn_base 起，每进入一次测试就把末尾数字 +1，例如 ...001、...002、...003。
+# 下一条记在 sn_state。下次再执行脚本会接着用，不从 001 重来。
+# 想从 sn_base 重新开始：删掉该文件，或把 sn_base 改成比文件里更大的号。
+# 试跑：ppx-test run p3_ccb_smt --set stress.cycles=2
+# window_title 是窗口标题里稳定的一段，包含即可。改成现场上位机标题里的字。
+station: p3_ccb_smt
+app: pctool.p3_ccb_smt
+description: P3 CCB SMT 上位机扫码
+caution: >-
+  开始后有 5 秒，请点击序列号输入框，并让右下角「通过 / 不通过」露在前面。
+  若焦点还在浏览器上，会先把标题包含 P3_CCB 的窗口拉到前台。
+  出现结果后立刻输入下一条；最长等 90 秒。序列号进度在 logs/p3_ccb_smt/next_sn.txt，下次启动尾数继续 +1。
+
+stress:
+  sn_base: "2020005002R309GD006700001"
+  sn_state: logs/p3_ccb_smt/next_sn.txt
+  cycles: 1000
+  wait_s: 90
+  arm_timeout_s: 20
+  poll_s: 0.5
+  startup_delay_s: 5
+  type_interval_s: 0.03
+  window_title: "P3_CCB"
+  verdict_roi: [0.70, 0.78, 0.98, 0.96]
