@@ -3,12 +3,12 @@
 - 生成代码后二次确认控制流、异常路径和硬件复位。
 - 串口与硬件路径必须 try/except/finally，异常写入当次 `logs/<工位>/<YYYYmmdd_HHMMSS>/full.log`。
 - 业务路径使用 logging。`print` 只用于 `cli.py` 的 `list` / `ports` / `show` 和启动前配置错误。
-- 全量 Type Hints，中文注释说明功能、入参和返回值。重构不改变通过/失败判定、时序和关键字规则。
+- 全量 Type Hints，中文注释说明功能、入参和返回值。重构不改变通过/失败判定、时序和关键字规则。搬代码前先用 `tests/core/`、`tests/apps/` 的现有离线单测锁住行为。
 - Python 3.11 及以上。本地门禁仍是 `pytest --ignore=tests/hardware` 与 `ruff check .`。`pyproject.toml` 已默认跳过 `hardware` 标记，单测超时 120 秒。GitHub Actions 在 ubuntu 与 windows 上用 Python 3.11 安装 `-e ".[report,dev]"`，执行 `ruff check src tests` 与 `python -m pytest -q`。
 
 # 目录职责
 
-入口是 `ppx-test`（`ppx_testkit.cli:main`）和 `python -m ppx_testkit`。不要新增根目录 `main.py`，不要恢复已删除的 `L5*`、`R3*`、`P3*`。仓库里没有 `src/ppx_testkit/stations/` 包，不要另起一套并行工位目录。
+康养代步设备（L5 / R3 / W3 / P3）自动化测试框架。入口是 `ppx-test`（`ppx_testkit.cli:main`）和 `python -m ppx_testkit`。不要新增根目录 `main.py`、`core/`、`cases/`、`tools/`，不要恢复已删除的 `L5*`、`R3*`、`P3*`。仓库里没有 `src/ppx_testkit/stations/` 包，不要另起一套并行工位目录。
 
 | 目录 | 职责 |
 | --- | --- |
@@ -18,13 +18,13 @@
 | `cli.py`、`settings.py`、`station_schema.py`、`logger.py`、`exceptions.py`、`exit_codes.py`、`utils/` | 入口、配置合并与校验、日志目录、异常与退出码、通用工具（timing / paths / sn / notify / ansi）。 |
 | `web/`、`cli.py` | 参数、配置、会话、状态展示。不做硬件操作。 |
 
-`config/stations/<工位>.yaml` 的 `app:` 决定加载 `ppx_testkit.apps.<app>.run`。禁止在 `core/factory.py` 或 `web/catalog.py` 堆 if-elif 工位表，禁止在工位代码里按机型写分支。
+`config/stations/<工位>.yaml` 的 `app:` 决定加载 `ppx_testkit.apps.<app>.run`。禁止在 `core/factory.py` 或 `web/catalog.py` 堆 if-elif 工位表或其他集中式分发字典，禁止在工位代码里按机型写分支。
 
 `apps/whitebox/r3_names.py` 只重导出 `profiles/r3.py`。改 R3 名称、菜单文案和日志器只改 profile，禁止两处复制。
 
-辅助工具写在对应的 `apps/` 模块里，用 `@register_tool` 登记，注册名与 YAML 的 `app:` 一致：`calculators.speed_calc`、`calculators.time_diff`、`pctool.mouse_locate`、`power_cycle.relay_probe`、`whitebox.lrd_debug`、`pctool.p3_ccb_smt`、`pctool.barcode_type_loop`。`pctool.p3_ccb_smt`、`pctool.barcode_type_loop` 自带轮次并写 `summary.json`。辅助工具不接入压测统计报告。`apps/whitebox/r3_menu.py` 是 `R3McbTester` 的菜单 mixin，入口是 `r3_mcb_whitebox`（`r3_mcb.action: interactive`），不登记。不要恢复已删除的 `Tool/` 或 `ppx_testkit.tools`，也不要再复制一份业务逻辑。`@register_station` 与 `BaseStation` 已存在，当前 YAML 工位仍走 `apps` 的 `run(settings, ctx)`。新增工位沿用这条路径，并在 `station_schema.py` 登记配置段。网页上的单独提示写在工位 YAML 顶层的 `caution`，不要写回注册表或 `web/catalog.py`。
+辅助工具写在对应的 `apps/` 模块里，用 `@register_tool` 登记，注册名与 YAML 的 `app:` 一致：`calculators.speed_calc`、`calculators.time_diff`、`pctool.mouse_locate`、`power_cycle.relay_probe`、`whitebox.lrd_debug`、`pctool.p3_ccb_smt`、`pctool.barcode_type_loop`。`pctool.p3_ccb_smt`、`pctool.barcode_type_loop` 自带轮次并写 `summary.json`。辅助工具不接入压测统计报告。`apps/whitebox/r3_menu.py` 是 `R3McbTester` 的菜单 mixin，入口是 `r3_mcb_whitebox`（`r3_mcb.action: interactive`），不登记。不要恢复已删除的 `Tool/` 或 `ppx_testkit.tools`，调用方和 `station_schema.py` 从 `apps.<app>` 导入，也不要再复制一份业务逻辑。`@register_station` 与 `BaseStation` 已存在，当前 YAML 工位仍走 `apps` 的 `run(settings, ctx)`。新增工位沿用这条路径，并在 `station_schema.py` 登记配置段。网页上的单独提示写在工位 YAML 顶层的 `caution`（字符串），不要写回注册表或 `web/catalog.py`。
 
-机型常量、DLL 路径、寄存器和窗口身份放 profile，业务流程放 apps。
+机型常量、DLL 路径、寄存器和窗口身份放 profile，业务流程放 apps。新增工位或机型功能只扩展 `apps/` 与 `profiles/`。
 
 # 配置驱动
 
@@ -64,4 +64,4 @@
 - 主线程超过 0.2 秒的等待用 `responsive_sleep` 或 `timing.sleep(秒, stop_event)`。可注入 `sleep` 的默认值用 `responsive_sleep`。后台线程和毫秒级轮询不要改成这种等待。
 - 压测工位返回 `summary.exit_code`。
 - 网页提示写在 YAML 的 `caution`。
-- 分层由 `tests/core/test_layering.py` 守卫。
+- 禁止跨层反向依赖，分层由 `tests/core/test_layering.py` 守卫。
