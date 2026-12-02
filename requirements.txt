@@ -1,28 +1,31 @@
-# 与 pyproject.toml 的 dependencies / optional-dependencies 版本约束一致。
-# 推荐安装：python -m pip install -e ".[win,gui,report,dev]"
-# 只装本文件：python -m pip install -r requirements.txt
-# 开发与 CI：python -m pip install -r requirements-dev.txt
+# 本文件是运行期依赖镜像，唯一来源是 pyproject.toml 的 dependencies 加上 optional-dependencies 里的 win / gui / report。
+# 改版本时先改 pyproject，再同步本文件。
+# 推荐安装命令是 python -m pip install -e ".[win,gui,report,dev]"（scripts\setup_env.bat 就是这样装的）。
+# 本文件只装第三方库，不安装 ppx_testkit，也不会生成 ppx-test；CI 和 scripts 都不引用本文件。
 
-# 串口与配置
+# [dependencies] 串口与 YAML 配置
+# serial：core/serial/。yaml：settings.py、web/catalog.py。
 pyserial>=3.5
 PyYAML>=6.0
 
-# 测试报告与 Excel 解析
-# CSV / HTML 报告使用标准库。xlsx 用例走 pandas，openpyxl 是 read_excel 的引擎。
-# chardet 只在 UTF-8 / GB18030 都解不开时做编码回退。
+# [report] 测试报告与 xlsx 用例
+# pandas、chardet：core/report/case_loader.py。chardet 只在 utf-8-sig / gb18030 都解不开时做编码回退。
+# openpyxl：代码不直接 import。pandas.read_excel 读 xlsx 时靠它做引擎，case_loader.py 的报错文案也点名了它。
 pandas>=2.0
 openpyxl>=3.1
 chardet>=5.0
 
-# Windows 桌面自动化
-# pywin32：utils/notify.py 的消息框。
-# pywinauto：core/gui/window.py、core/gui/process.py 的窗口与控件。
+# [win] Windows 桌面自动化
+# win32api / win32con：utils/notify.py。pywinauto：core/gui/window.py、core/gui/process.py。
 pywin32>=306; sys_platform == "win32"
 pywinauto>=0.6.8; sys_platform == "win32"
 
-# GUI 自动化与图像识别
-# pyautogui 截图返回 Pillow 图像，导入时依赖 pygetwindow。
-# opencv-python / numpy：屏幕 HSV 绿灯判定与失败截图标注。
+# [gui] 键鼠、截图与图像识别
+# pyautogui：core/gui/screen.py、apps/pctool/barcode_type_loop.py。
+# pygetwindow：代码不直接 import，是 pyautogui 的传递依赖，此处保留显式声明。
+# psutil：core/gui/window.py（按进程名判断是否在跑）、core/gui/process.py（结束名称匹配的进程）。
+# pillow（PIL）、numpy、opencv-python（cv2）：core/gui/screen.py。cv2 另见 apps/fct/p3_fcb.py。
+# opencv-python 除颜色判定外，还用于 pyautogui.locateOnScreen 的 confidence 识图（r3_assembly_upgrade）。
 pyautogui>=0.9.54
 pygetwindow>=0.0.9
 psutil>=5.9
@@ -30,5 +33,4 @@ pillow>=10.0
 opencv-python>=4.8
 numpy>=1.26
 
-# Web 控制台
-# web/server.py 使用标准库 http.server，没有额外第三方包。配置解析复用上面的 PyYAML。
+# Web 控制台用标准库 http.server，计算器弹窗用标准库 tkinter。

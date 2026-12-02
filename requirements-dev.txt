@@ -1,5 +1,17 @@
+# 唯一来源是 pyproject 的 optional-dependencies.dev。
+# 本文件先通过 -r 引入全部运行期依赖，所以版本只在 requirements.txt 里出现一次，不会冲突。
+# CI 装的是 -e ".[report,dev]"，不读本文件。
+
 -r requirements.txt
+
+# 单元测试
 pytest>=8.0
+
+# 静态检查：ruff check .
 ruff>=0.5
+
+# 覆盖率插件，pyproject 与 CI 默认未启用
 pytest-cov>=5.0
+
+# pyproject 的 timeout = 120 依赖它
 pytest-timeout>=2.3
