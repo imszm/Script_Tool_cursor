@@ -34,7 +34,7 @@ scripts\run_station.bat relay_power_cycle --set test.cycles=2 --port relay=COM3 
 scripts\start_ui.bat
 ```
 
-`scripts\start_ui.bat` 打开 `http://127.0.0.1:8765`。`COM3`、`COM13` 是示例，以 `ports` 打出来的口为准。`relay_power_cycle` 默认 200000 轮，失败保持上电。其余用法见 [使用说明书](docs/user_guide.md)。
+`scripts\start_ui.bat` 打开 `http://127.0.0.1:8765`。`COM3`、`COM13` 是示例，以 `ports` 打出来的口为准。`relay_power_cycle` 默认 200000 轮，失败保持上电。其余用法见 [使用说明书](user_guide.md)。
 
 ## 目录结构
 
@@ -76,7 +76,7 @@ tests/hardware/                           真实串口 / 继电器
 
 ## 工位
 
-共 32 个，`ppx-test list` 可以列出。`app:` 的点号对应 `src/ppx_testkit/apps/<域>/<模块>.py` 中的 `run(settings, ctx) -> int`。按用途分组的完整清单见 [使用说明书](docs/user_guide.md) 的「选哪个工位」。
+共 32 个，`ppx-test list` 可以列出。`app:` 的点号对应 `src/ppx_testkit/apps/<域>/<模块>.py` 中的 `run(settings, ctx) -> int`。按用途分组的完整清单见 [使用说明书](user_guide.md) 的「选哪个工位」。
 
 ## 新增工位
 

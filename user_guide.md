@@ -341,7 +341,7 @@ ppx-test run mouse_locate
 
 改完配置先 `ppx-test show <工位>`。配置错误会直接打印原因，不会去动继电器。
 
-新增一个工位见 [README 的「新增工位」](../README.md#新增工位)。
+新增一个工位见 [README 的「新增工位」](README.md#新增工位)。
 
 ## 11. 常见报错排查
 
